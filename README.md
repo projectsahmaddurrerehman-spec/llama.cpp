@@ -1,3 +1,5 @@
+> **This branch adds an experimental memory budget (`--mem-budget-mb`)** that runs models larger than RAM by streaming layers from disk. See [docs/mem-budget.md](docs/mem-budget.md) for usage, measurements and limits.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

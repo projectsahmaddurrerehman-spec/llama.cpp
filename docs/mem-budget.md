@@ -4,15 +4,19 @@
 The weights that fit stay in RAM. The remaining layers are read from the model file on every pass, with
 direct (uncached) I/O, while the previous layer is being computed.
 
-Status: experimental.
+## Status
 
-- Tested on Windows 11 (x86-64, CPU only) with Llama-3.2-3B Q4_K_M under an artificial 950 MB memory cap.
-- The Linux and macOS code paths are written but have not been compiled or run yet.
-- Not yet run on a 70B model. The 70B figures below are estimates.
+Experimental, CPU only.
+
+| Platform | State |
+|---|---|
+| Windows 11, x86-64 (MinGW GCC 16.2) | Built and tested with a 3B model under a 950 MB memory cap |
+| Linux, x86-64 (Ubuntu 24.04, GCC 13.3) | Built without changes; 3B tests pass; a 70B model ran in 20,000 and 10,000 MiB |
+| macOS | Code path written, not compiled or run yet |
 
 ## Usage
 
-    llama-cli -m model.gguf --mem-budget-mb 20000 -c 4096 -ub 64
+    llama-cli -m model.gguf --mem-budget-mb 20000 -c 4096 -ub 16
 
 | Control | Meaning |
 |---|---|
@@ -22,8 +26,9 @@ Status: experimental.
 | `LLAMA_MEM_RESERVE_MB` | Part of the budget kept for the runtime outside weights and context (default 96). |
 | `LLAMA_MEM_STATS_FILE` | File that receives the plan and the statistics. |
 
-A budget implies `--load-mode dio`, no mmap and no weight repacking. It is CPU only.
+A budget implies `--load-mode dio`, no mmap and no weight repacking.
 A smaller context (`-c`) and micro-batch (`-ub`) leave more of the budget for resident layers.
+On a machine with few cores, leave a core for the reader: on a 2-core VM, 2 compute threads were faster than 4.
 If the budget cannot hold the minimum (tensors outside the layers, two layer slots, the context and the
 reserve), loading stops with a message that states the minimum.
 
@@ -37,11 +42,14 @@ reserve), loading stops with a message that states the minimum.
    the other slot with the next layer.
 
 Source: `src/llama-direct-reader.*` (uncached, sector-aligned, zero-copy reads) and `src/llama-weight-streamer.*`.
-
 ## Measured
 
-Llama-3.2-3B Q4_K_M, Ryzen 5 7520U, 4 threads, NVMe drive at about 1,650 MiB/s, working set capped at 950 MB,
-`llama-bench` tg128 with a q4_0 KV cache.
+Generation speed is the read speed of the drive divided by the bytes streamed per token. The streamed runs
+below match that figure closely, so the drive decides the speed.
+
+### Llama-3.2-3B Q4_K_M (1.9 GB) on a Windows laptop, working set capped at 950 MB
+
+Ryzen 5 7520U, 4 threads, NVMe drive at about 1,650 MiB/s, `llama-bench` tg128, q4_0 KV cache.
 
 | Setup | Generation speed | Peak working set |
 |---|---|---|
@@ -49,16 +57,30 @@ Llama-3.2-3B Q4_K_M, Ryzen 5 7520U, 4 threads, NVMe drive at about 1,650 MiB/s, 
 | budget 950 MiB | 1.26 tok/s | 807 MB |
 | budget 950 MiB, `-ub 16` | 1.33 tok/s | 916 MB |
 
-- The generated text is identical to a normal run.
-- The mmap run read 262,023 MiB through page faults to generate 128 tokens.
-- Prompt processing is not slowed down (43 tok/s for a 512-token prompt), because a whole batch shares one
-  pass over the layers.
-- Generation speed is the read speed of the drive divided by the bytes streamed per token.
-- Without a cap the same model generates about 10 tok/s. Streaming is a way to run a model that does not
-  fit, not a way to make it fast.
+The mmap run read 262,023 MiB through page faults to generate 128 tokens. Without a cap the same model
+generates about 10 tok/s. Prompt processing is not slowed down (43 tok/s for a 512-token prompt).
 
-Estimate, not measured: a 70B Q4_K_M model (about 40 GB) with a 20 GB budget streams roughly 25 GB per token.
-That is about 15 s per token on a 1.6 GB/s drive and 4-5 s per token on a 5-7 GB/s drive.
+### Llama-3.3-70B Q4_K_M (42.5 GB) on a free Kaggle CPU notebook (Linux)
+
+2 cores / 4 threads, 30 GiB RAM, drive at about 242 MiB/s sustained, `llama-completion -c 512 -ub 16`.
+
+| Setup | Time per token | Peak RSS | Read per token |
+|---|---|---|---|
+| mmap, `--no-repack`, 4 threads, no budget | 127.9 s | 26.4 GiB | roughly 24 GiB |
+| budget 20000 MiB, 2 threads | 91.0 s | 19.4 GiB | 21,997 MiB |
+| budget 10000 MiB, 2 threads | 132.5 s | 9.5 GiB | 32,070 MiB |
+
+- All three runs produced the same text for every token they generated (9 to 13 tokens; each run was
+  stopped at a 25 to 30 minute limit).
+- This shows that a 42.5 GB model runs correctly inside the budget. It is not a usable speed: the drive is slow.
+- The mmap run had the whole 30 GiB of the machine, so this is not an equal-memory comparison.
+- Estimate, not measured: on a 3 GiB/s drive the 20000 MiB run would need about 7 s per token.
+
+The 3B tests also pass on Linux: identical text at budgets of 950 and 3000 MiB (peak RSS 872 MiB at 950),
+and a refusal at 300 MiB.
+
+Comparing text: weight repacking changes floating-point rounding, so compare a budget run against a normal
+run started with `--no-repack`.
 
 ## Limits
 
