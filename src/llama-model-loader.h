@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-direct-reader.h"
 
 #include "ggml-cpp.h"
 
@@ -117,6 +118,7 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
+    std::vector<std::unique_ptr<llama_direct_reader>> dio_readers; // one per file, only with --load-mode dio
     llama_ftype ftype;
     llama_fver  fver;
 

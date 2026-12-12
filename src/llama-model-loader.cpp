@@ -582,6 +582,11 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        if (use_direct_io && getenv("LLAMA_DIO_LEGACY") == nullptr) {
+            dio_readers.emplace_back(new llama_direct_reader(fname.c_str()));
+            LLAMA_LOG_INFO("%s: direct tensor reader: %s I/O, alignment %zu\n", __func__,
+                dio_readers.back()->is_direct() ? "uncached" : "buffered", dio_readers.back()->alignment());
+        }
         contexts.emplace_back(ctx);
 
         // Save tensors data offset of the main file.
@@ -1920,9 +1925,15 @@ bool llama_model_loader::load_all_data(
         } else {
             const auto & file = files.at(weight->idx);
 
-            if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                        if (ggml_backend_buffer_is_host(cur->buffer)) {
+                llama_direct_reader * rd = weight->idx < dio_readers.size() ? dio_readers[weight->idx].get() : nullptr;
+                if (rd) {
+                    const llama_dio_request req = { weight->offs, n_size, cur->data };
+                    rd->read(&req, 1);
+                } else {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -2000,11 +2011,19 @@ bool llama_model_loader::load_all_data(
                             throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
                         }
                     }
-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
-                    file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
-
-                    const uint8_t * data = read_dst + pad;
+                                        uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                    const uint8_t * data = nullptr;
+                    llama_direct_reader * rd = weight->idx < dio_readers.size() ? dio_readers[weight->idx].get() : nullptr;
+                                        if (rd) {
+                        // aligned range into the aligned staging buffer: the reader reads it in place, no extra copy
+                        const llama_dio_request req = { aligned_offset, std::min(read_size, rd->size() - aligned_offset), read_dst };
+                        rd->read(&req, 1);
+                        data = read_dst + pad;
+                    } else {
+                        file->seek(aligned_offset, SEEK_SET);
+                        file->read_raw_unsafe(read_dst, read_size);
+                        data = read_dst + pad;
+                    }
                     ggml_backend_tensor_set(cur, data, 0, n_size);
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
