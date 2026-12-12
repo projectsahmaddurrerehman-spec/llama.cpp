@@ -164,6 +164,18 @@ struct llama_weight_streamer::impl {
     size_t                slot_size = 0;
     ggml_backend_buffer_t buf       = nullptr; // wraps base; the streamed tensors point into it
 
+    // set by create(), used when the first context is attached
+    ggml_backend_dev_t    cpu_dev    = nullptr;
+    size_t                budget     = 0;
+    size_t                fixed      = 0;       // weights outside the layers: never streamed
+    size_t                align      = 4096;
+    size_t                max_tensor = 0;
+    bool                  attached   = false;
+    size_t                ctx_bytes  = 0;       // memory of the context the layers were placed for
+    std::vector<ws_layer> pinned;               // the layers that stay resident, in layer order
+    uint8_t *             pin_base   = nullptr;
+    ggml_backend_buffer_t pin_buf    = nullptr; // wraps pin_base
+
     // compute thread only
     int mapped       = -1; // index into stream of the layer whose tensors point at loaded data
     int next_q       = 0;  // next layer of the cycle to queue
@@ -301,6 +313,12 @@ struct llama_weight_streamer::impl {
     }
 
     void begin_pass() {
+        if (!attached) {
+            GGML_ABORT("weight streamer: begin_pass() was called before attach_context()");
+        }
+        if (stream.empty()) {
+            return; // every layer is resident
+        }
         n_passes++;
         if (done_in_pass != 0 || (mapped != 0 && !map_layer(0))) {
             // the previous pass did not finish, or the first streamed layer is not in a slot: start over
@@ -340,6 +358,140 @@ struct llama_weight_streamer::impl {
             done_in_pass = 0;
         }
     }
+
+    // move the first n_pin layers out of the slots into memory of their own and load them
+    void pin(size_t n_pin) {
+        if (n_pin == 0) {
+            return;
+        }
+        size_t pin_size = 0;
+        for (size_t k = 0; k < n_pin; ++k) {
+            pin_size += stream[k].size;
+        }
+        pin_base = (uint8_t *) ws_alloc_aligned(pin_size, align);
+        if (pin_base == nullptr) {
+            throw std::runtime_error(format("weight streamer: failed to allocate %.0f MiB for the resident layers", ws_mib(pin_size)));
+        }
+        pin_buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, pin_base, pin_size, max_tensor);
+        if (pin_buf == nullptr) {
+            throw std::runtime_error("weight streamer: failed to create the buffer for the resident layers");
+        }
+        ggml_backend_buffer_set_usage(pin_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        // read the layers, one call per file
+        std::map<uint16_t, std::vector<llama_dio_request>> reqs;
+        size_t off = 0;
+        for (size_t k = 0; k < n_pin; ++k) {
+            for (const auto & r : stream[k].runs) {
+                reqs[r.file].push_back({ r.file_off, r.file_len, pin_base + off + r.slot_off });
+            }
+            off += stream[k].size;
+        }
+        for (auto & it : reqs) {
+            readers[it.first]->read(it.second.data(), it.second.size());
+        }
+
+        // point the tensors at the resident copy
+        off = 0;
+        for (size_t k = 0; k < n_pin; ++k) {
+            for (auto & wt : stream[k].tensors) {
+                wt.t->buffer = nullptr;
+                wt.t->data   = nullptr;
+                if (ggml_backend_tensor_alloc(pin_buf, wt.t, pin_base + off + wt.off) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error(format("weight streamer: failed to place tensor %s", ggml_get_name(wt.t)));
+                }
+            }
+            off += stream[k].size;
+        }
+        pinned.assign(std::make_move_iterator(stream.begin()), std::make_move_iterator(stream.begin() + (std::ptrdiff_t) n_pin));
+        stream.erase(stream.begin(), stream.begin() + (std::ptrdiff_t) n_pin);
+    }
+
+    // a context of the model has allocated its memory: decide which layers stay resident, load them and start streaming the others
+    void attach(size_t kv_bytes, size_t compute_bytes) {
+        const size_t ctx = kv_bytes + compute_bytes;
+        if (attached) {
+            if (ctx > ctx_bytes) {
+                ws_report("weight streamer: warning: this context needs %.0f MiB more than the one the layers were placed for, the memory budget can be exceeded",
+                          ws_mib(ctx - ctx_bytes));
+            }
+            return;
+        }
+        if (pin_base != nullptr) {
+            throw std::runtime_error("weight streamer: an earlier context failed while the resident layers were loaded");
+        }
+        const size_t runtime    = ws_env_mib("LLAMA_MEM_RESERVE_MB", 96);
+        const size_t reserve    = ctx + runtime;
+        const size_t n_slots    = slots.size();
+        const size_t slots_size = n_slots * slot_size;
+
+        size_t all_layers = 0;
+        for (const auto & l : stream) {
+            all_layers += l.size;
+        }
+
+        size_t n_pin = 0, pinned_bytes = 0;
+        if (fixed + all_layers + reserve <= budget) {
+            n_pin        = stream.size(); // everything fits
+            pinned_bytes = all_layers;
+        } else {
+            if (fixed + slots_size + reserve > budget) {
+                const size_t need_mib = (fixed + slots_size + reserve + WS_MIB - 1) / WS_MIB;
+                const std::string msg = format("weight streamer: the memory budget of %.0f MiB is too small for this model and context, at least %zu MiB is needed "
+                                               "(%.0f MiB embeddings and other tensors + %zu slots x %.0f MiB + %.0f MiB KV cache + %.0f MiB compute buffers + %.0f MiB runtime reserve); "
+                                               "a smaller context (-c) or batch (-ub) needs less",
+                                               ws_mib(budget), need_mib, ws_mib(fixed), n_slots, ws_mib(slot_size), ws_mib(kv_bytes), ws_mib(compute_bytes), ws_mib(runtime));
+                ws_report("%s", msg.c_str());
+                throw std::runtime_error(msg);
+            }
+            size_t avail = budget - fixed - slots_size - reserve;
+            while (n_pin + n_slots + 1 <= stream.size() && stream[n_pin].size <= avail) {
+                avail        -= stream[n_pin].size;
+                pinned_bytes += stream[n_pin].size;
+                n_pin++;
+            }
+        }
+
+        const double t0 = ws_now();
+        pin(n_pin);
+        const double t_pin = ws_now() - t0;
+
+        ws_report("weight streamer: budget %.0f MiB, of which %.0f MiB for the context (%.0f MiB KV cache + %.0f MiB compute buffers) and %.0f MiB runtime reserve",
+                  ws_mib(budget), ws_mib(ctx), ws_mib(kv_bytes), ws_mib(compute_bytes), ws_mib(runtime));
+        if (stream.empty()) {
+            // nothing is streamed: the slots are not needed
+            ggml_backend_buffer_free(buf);
+            buf = nullptr;
+            ws_free_aligned(base);
+            base = nullptr;
+            ws_report("weight streamer: all %zu layers stay resident (%.0f MiB, loaded in %.1f s), nothing is streamed", pinned.size(), ws_mib(pinned_bytes), t_pin);
+        } else {
+            size_t stream_bytes = 0, n_scattered = 0;
+            for (int k = 0; k < n_stream(); ++k) {
+                k_of_layer[stream[k].il] = k;
+                stream_bytes += stream[k].size;
+                if (stream[k].runs.size() > 1) {
+                    n_scattered++;
+                }
+            }
+            const std::string resident_layers = pinned.empty() ? std::string("no layers") : format("layers %d-%d", pinned.front().il, pinned.back().il);
+            ws_report("weight streamer: resident %.0f MiB = %.0f MiB embeddings and other tensors + %.0f MiB for %s + %zu slots x %.0f MiB, resident layers loaded in %.1f s",
+                      ws_mib(fixed + pinned_bytes + slots_size), ws_mib(fixed), ws_mib(pinned_bytes), resident_layers.c_str(), n_slots, ws_mib(slot_size), t_pin);
+            ws_report("weight streamer: streaming layers %d-%d from disk, %.0f MiB per pass", stream.front().il, stream.back().il, ws_mib(stream_bytes));
+            if (n_scattered > 0) {
+                ws_report("weight streamer: %zu of the streamed layers are stored in several ranges of the model files", n_scattered);
+            }
+
+            // start reading the first layers
+            worker = std::thread([this] { run(); });
+            for (int i = 0; i < (int) n_slots; ++i) {
+                queue(i, i);
+            }
+            next_q = (int) n_slots % n_stream();
+        }
+        attached  = true;
+        ctx_bytes = ctx;
+    }
 };
 
 llama_weight_streamer::llama_weight_streamer() : pimpl(std::make_unique<impl>()) {}
@@ -365,6 +517,11 @@ llama_weight_streamer::~llama_weight_streamer() {
                 g_streamed.erase(wt.t);
             }
         }
+        for (const auto & l : p.pinned) {
+            for (const auto & wt : l.tensors) {
+                g_streamed.erase(wt.t);
+            }
+        }
     }
     if (p.n_passes > 0) {
         ws_report("weight streamer: %llu passes, %llu layer reads, %.0f MiB read at %.0f MiB/s, %.1f ms per pass waiting for reads, %llu resyncs",
@@ -376,6 +533,10 @@ llama_weight_streamer::~llama_weight_streamer() {
         ggml_backend_buffer_free(p.buf);
     }
     ws_free_aligned(p.base);
+    if (p.pin_buf != nullptr) {
+        ggml_backend_buffer_free(p.pin_buf);
+    }
+    ws_free_aligned(p.pin_base);
 }
 
 size_t llama_weight_streamer::budget_bytes(uint32_t mem_budget_mb) {
@@ -398,6 +559,10 @@ bool llama_weight_streamer::is_streamed(const ggml_tensor * t) {
 
 void llama_weight_streamer::begin_pass() {
     pimpl->begin_pass();
+}
+
+void llama_weight_streamer::attach_context(size_t kv_bytes, size_t compute_bytes) {
+    pimpl->attach(kv_bytes, compute_bytes);
 }
 
 bool llama_weight_streamer::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
@@ -424,9 +589,8 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     if (budget == 0 || ml.files.empty() || cpu_dev == nullptr) {
         return nullptr;
     }
-    const size_t reserve        = ws_env_mib("LLAMA_MEM_RESERVE_MB", 160);
-    const size_t weights_budget = budget > reserve ? budget - reserve : 0;
-    const int    n_slots        = 2;
+    const size_t runtime = ws_env_mib("LLAMA_MEM_RESERVE_MB", 96);
+    const int    n_slots = 2;
 
     // one uncached reader per model file
     std::vector<std::unique_ptr<llama_direct_reader>> readers;
@@ -483,74 +647,58 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     }
     const size_t fixed = total - layer_bytes; // never streamed: embeddings, norms and other tensors outside the layers
 
-    if (fixed + layer_bytes <= weights_budget) {
-        ws_report("weight streamer: not needed, %.0f MiB of weights fit in the budget (%.0f MiB - %.0f MiB reserve)",
-                  ws_mib(total), ws_mib(budget), ws_mib(reserve));
-        return nullptr;
-    }
     if (cand.size() < (size_t) n_slots + 1) {
         ws_report("weight streamer: disabled, only %zu layers can be streamed", cand.size());
         return nullptr;
     }
 
-    // keep the first layers resident while they fit, stream the rest
-    const size_t slots_bytes = (size_t) n_slots * max_size;
-    if (fixed + slots_bytes > weights_budget) {
-        // the tensors outside the layers and the slots are the minimum: do not run over the budget
-        const size_t need_mib = (fixed + slots_bytes + reserve + WS_MIB - 1) / WS_MIB;
-        const std::string msg = format("weight streamer: the memory budget of %.0f MiB is too small for this model, at least %zu MiB is needed "
-                                       "(%.0f MiB embeddings and other tensors + %d slots x %.0f MiB + %.0f MiB reserve)",
-                                       ws_mib(budget), need_mib, ws_mib(fixed), n_slots, ws_mib(max_size), ws_mib(reserve));
+    // the tensors outside the layers, the slots and the runtime reserve are needed whatever the context is
+    const size_t slots_size = (size_t) n_slots * max_size;
+    if (fixed + slots_size + runtime > budget) {
+        const size_t need_mib = (fixed + slots_size + runtime + WS_MIB - 1) / WS_MIB;
+        const std::string msg = format("weight streamer: the memory budget of %.0f MiB is too small for this model, at least %zu MiB plus the memory of the context is needed "
+                                       "(%.0f MiB embeddings and other tensors + %d slots x %.0f MiB + %.0f MiB runtime reserve)",
+                                       ws_mib(budget), need_mib, ws_mib(fixed), n_slots, ws_mib(max_size), ws_mib(runtime));
         ws_report("%s", msg.c_str());
         throw std::runtime_error(msg);
     }
-    size_t avail = weights_budget > fixed + slots_bytes ? weights_budget - fixed - slots_bytes : 0;
-    size_t n_pin = 0, pinned_bytes = 0;
-    while (n_pin + n_slots + 1 <= cand.size() && cand[n_pin].bytes <= avail) {
-        avail        -= cand[n_pin].bytes;
-        pinned_bytes += cand[n_pin].bytes;
-        n_pin++;
-    }
-    const std::string resident_layers = n_pin == 0 ? std::string("no layers") : format("layers %d-%d", cand[0].il, cand[n_pin - 1].il);
 
     std::unique_ptr<llama_weight_streamer> res(new llama_weight_streamer());
     impl & p = *res->pimpl;
     p.model_key = model_key;
+    p.cpu_dev   = cpu_dev;
+    p.budget    = budget;
+    p.fixed     = fixed;
+    p.align     = align;
+    p.slot_size = max_size;
     p.readers   = std::move(readers);
-    p.stream.assign(std::make_move_iterator(cand.begin() + n_pin), std::make_move_iterator(cand.end()));
+    p.stream    = std::move(cand);
 
-    size_t max_tensor = 0, stream_bytes = 0, n_scattered = 0;
-    int    max_il     = 0;
+    int max_il = 0;
     for (const auto & l : p.stream) {
-        p.slot_size   = std::max(p.slot_size, l.size);
-        max_il        = std::max(max_il, l.il);
-        stream_bytes += l.size;
-        if (l.runs.size() > 1) {
-            n_scattered++;
-        }
+        max_il = std::max(max_il, l.il);
         for (const auto & wt : l.tensors) {
-            max_tensor = std::max(max_tensor, wt.size);
+            p.max_tensor = std::max(p.max_tensor, wt.size);
         }
     }
-    const size_t slots_size = (size_t) n_slots * p.slot_size;
 
     p.base = (uint8_t *) ws_alloc_aligned(slots_size, align);
     if (p.base == nullptr) {
         throw std::runtime_error(format("weight streamer: failed to allocate %.0f MiB for the layer slots", ws_mib(slots_size)));
     }
-    p.buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, p.base, slots_size, max_tensor);
+    p.buf = ggml_backend_dev_buffer_from_host_ptr(cpu_dev, p.base, slots_size, p.max_tensor);
     if (p.buf == nullptr) {
         throw std::runtime_error("weight streamer: failed to create the buffer for the layer slots");
     }
     ggml_backend_buffer_set_usage(p.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // place the streamed tensors in the first slot for now; map_layer() points them at the slot that holds their data
+    // every layer can be streamed: place its tensors in the first slot for now, so that the loader skips them.
+    // attach_context() moves the layers that stay resident, map_layer() points the others at the slot with their data
     p.k_of_layer.assign((size_t) max_il + 1, -1);
+    p.slots.assign((size_t) n_slots, ws_slot());
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        for (int k = 0; k < p.n_stream(); ++k) {
-            ws_layer & l = p.stream[k];
-            p.k_of_layer[l.il] = k;
+        for (auto & l : p.stream) {
             for (auto & wt : l.tensors) {
                 if (ggml_backend_tensor_alloc(p.buf, wt.t, p.base + wt.off) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error(format("weight streamer: failed to place tensor %s", ggml_get_name(wt.t)));
@@ -561,21 +709,8 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
         g_streamers[model_key] = res.get();
     }
 
-    // start reading the first layers
-    p.slots.assign((size_t) n_slots, ws_slot());
-    p.worker = std::thread([ptr = res->pimpl.get()] { ptr->run(); });
-    for (int i = 0; i < n_slots; ++i) {
-        p.queue(i, i);
-    }
-    p.next_q = n_slots % p.n_stream();
-
-    ws_report("weight streamer: budget %.0f MiB, %.0f MiB of it reserved for the context and runtime", ws_mib(budget), ws_mib(reserve));
-    ws_report("weight streamer: resident %.0f MiB = %.0f MiB embeddings and other tensors + %.0f MiB for %s + %d slots x %.0f MiB",
-              ws_mib(fixed + pinned_bytes + slots_size), ws_mib(fixed), ws_mib(pinned_bytes), resident_layers.c_str(), n_slots, ws_mib(p.slot_size));
-    ws_report("weight streamer: streaming layers %d-%d from disk, %.0f MiB per pass", p.stream.front().il, p.stream.back().il, ws_mib(stream_bytes));
-    if (n_scattered > 0) {
-        ws_report("weight streamer: %zu of the streamed layers are stored in several ranges of the model files", n_scattered);
-    }
+    ws_report("weight streamer: budget %.0f MiB, %zu layers (%.0f MiB) can be streamed; the resident layers are chosen when the context is created",
+              ws_mib(budget), p.stream.size(), ws_mib(layer_bytes));
 
     return res;
 }

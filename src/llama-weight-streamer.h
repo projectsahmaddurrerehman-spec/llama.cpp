@@ -8,7 +8,7 @@
 // Controls (in MiB):
 //   llama_model_params::mem_budget_mb / --mem-budget-mb   total memory budget, 0 disables streaming
 //   LLAMA_MEM_BUDGET_MB   the same budget from the environment, used when the parameter is 0
-//   LLAMA_MEM_RESERVE_MB  part of the budget kept for the context and runtime (default 160)
+//   LLAMA_MEM_RESERVE_MB  part of the budget kept for the runtime, on top of the memory of the context (default 96)
 //   LLAMA_MEM_STATS_FILE  optional file that receives the plan and the statistics
 
 #include "ggml.h"
@@ -26,9 +26,9 @@ public:
     static size_t budget_bytes(uint32_t mem_budget_mb);
 
     // Called by load_tensors() after the tensors are created and before their buffers are allocated.
-    // Places the tensors of the streamed layers in the slots and starts the reader thread.
-    // Returns nullptr when the budget is 0, or when the weights fit in it.
-    // Throws std::runtime_error when the budget is smaller than the minimum the model needs.
+    // Places the tensors of all layers in the slots, so that the loader skips them. Nothing is read yet.
+    // Returns nullptr when the budget is 0 or the model cannot be streamed.
+    // Throws std::runtime_error when the budget is below the minimum the model needs.
     // model_key identifies the model for find(): the address of its hparams.
     static std::unique_ptr<llama_weight_streamer> create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev, size_t budget);
 
@@ -42,6 +42,10 @@ public:
 
     // call before computing a graph that runs the layers from the start
     void begin_pass();
+
+    // call when a context of the model has allocated its memory (sizes in bytes): the first call decides which
+    // layers stay resident, loads them and starts streaming the others. Throws when the budget cannot hold the context.
+    void attach_context(size_t kv_bytes, size_t compute_bytes);
 
     ~llama_weight_streamer();
 

@@ -621,6 +621,25 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        // weight streaming: the memory of the context is known now, so the streamer can decide which layers stay resident
+        if (cparams.cb_eval == llama_weight_streamer::eval_callback) {
+            size_t kv_bytes = 0, compute_bytes = 0;
+            if (memory) {
+                for (const auto & [buft, size] : memory->memory_breakdown()) {
+                    kv_bytes += size;
+                }
+            }
+            if (moe_cache) {
+                for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+                    kv_bytes += size;
+                }
+            }
+            for (const auto & backend_ptr : backends) {
+                compute_bytes += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptr.get());
+            }
+            static_cast<llama_weight_streamer *>(cparams.cb_eval_user_data)->attach_context(kv_bytes, compute_bytes);
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
