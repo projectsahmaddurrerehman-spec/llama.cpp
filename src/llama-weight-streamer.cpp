@@ -495,6 +495,15 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
 
     // keep the first layers resident while they fit, stream the rest
     const size_t slots_bytes = (size_t) n_slots * max_size;
+    if (fixed + slots_bytes > weights_budget) {
+        // the tensors outside the layers and the slots are the minimum: do not run over the budget
+        const size_t need_mib = (fixed + slots_bytes + reserve + WS_MIB - 1) / WS_MIB;
+        const std::string msg = format("weight streamer: the memory budget of %.0f MiB is too small for this model, at least %zu MiB is needed "
+                                       "(%.0f MiB embeddings and other tensors + %d slots x %.0f MiB + %.0f MiB reserve)",
+                                       ws_mib(budget), need_mib, ws_mib(fixed), n_slots, ws_mib(max_size), ws_mib(reserve));
+        ws_report("%s", msg.c_str());
+        throw std::runtime_error(msg);
+    }
     size_t avail = weights_budget > fixed + slots_bytes ? weights_budget - fixed - slots_bytes : 0;
     size_t n_pin = 0, pinned_bytes = 0;
     while (n_pin + n_slots + 1 <= cand.size() && cand[n_pin].bytes <= avail) {
@@ -566,9 +575,6 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     ws_report("weight streamer: streaming layers %d-%d from disk, %.0f MiB per pass", p.stream.front().il, p.stream.back().il, ws_mib(stream_bytes));
     if (n_scattered > 0) {
         ws_report("weight streamer: %zu of the streamed layers are stored in several ranges of the model files", n_scattered);
-    }
-    if (fixed + slots_size > weights_budget) {
-        ws_report("weight streamer: warning: the budget is too small, at least %.0f MiB is needed", ws_mib(fixed + slots_size + reserve));
     }
 
     return res;

@@ -28,6 +28,7 @@ public:
     // Called by load_tensors() after the tensors are created and before their buffers are allocated.
     // Places the tensors of the streamed layers in the slots and starts the reader thread.
     // Returns nullptr when the budget is 0, or when the weights fit in it.
+    // Throws std::runtime_error when the budget is smaller than the minimum the model needs.
     // model_key identifies the model for find(): the address of its hparams.
     static std::unique_ptr<llama_weight_streamer> create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev, size_t budget);
 
