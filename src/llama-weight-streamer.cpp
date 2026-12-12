@@ -474,7 +474,9 @@ struct llama_weight_streamer::impl {
                     n_scattered++;
                 }
             }
-            const std::string resident_layers = pinned.empty() ? std::string("no layers") : format("layers %d-%d", pinned.front().il, pinned.back().il);
+            const std::string resident_layers = pinned.empty()     ? std::string("no layers") :
+                                                pinned.size() == 1 ? format("layer %d", pinned.front().il) :
+                                                                     format("layers %d-%d", pinned.front().il, pinned.back().il);
             ws_report("weight streamer: resident %.0f MiB = %.0f MiB embeddings and other tensors + %.0f MiB for %s + %zu slots x %.0f MiB, resident layers loaded in %.1f s",
                       ws_mib(fixed + pinned_bytes + slots_size), ws_mib(fixed), ws_mib(pinned_bytes), resident_layers.c_str(), n_slots, ws_mib(slot_size), t_pin);
             ws_report("weight streamer: streaming layers %d-%d from disk, %.0f MiB per pass", stream.front().il, stream.back().il, ws_mib(stream_bytes));
