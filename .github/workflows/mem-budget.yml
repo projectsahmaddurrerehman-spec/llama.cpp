@@ -1,0 +1,46 @@
+name: mem-budget
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [flex70b-dev]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+concurrency:
+  group: mem-budget-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (CPU only)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build -j 4 --target llama-bench llama-completion
+
+      - name: Cache the test model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: models/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+          key: llama-3.2-3b-q4km-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Download the test model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models
+          curl -sSL --fail --retry 3 -o models/Llama-3.2-3B-Instruct-Q4_K_M.gguf https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+
+      - name: Memory budget tests
+        run: python3 scripts/mem-budget-test.py build/bin models/Llama-3.2-3B-Instruct-Q4_K_M.gguf
