@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-weight-streamer.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1503,6 +1504,9 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // streams the layers that do not fit in the memory budget; declared last so that it is destroyed first
+    std::unique_ptr<llama_weight_streamer> streamer;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1901,7 +1905,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && llama_weight_streamer::budget_from_env() == 0, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -2027,6 +2031,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    // weight streaming (LLAMA_MEM_BUDGET_MB): keep what fits in the budget resident, stream the other layers from disk
+    if (!ml.no_alloc) {
+        pimpl->streamer = llama_weight_streamer::create(ml, &hparams, cpu_dev);
+    }
 
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data

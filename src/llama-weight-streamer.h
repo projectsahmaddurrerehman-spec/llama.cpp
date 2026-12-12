@@ -1,0 +1,53 @@
+#pragma once
+
+// llama_weight_streamer: runs a model whose weights do not fit in a memory budget.
+// The tensors that fit stay resident. The remaining layers are streamed from disk on every pass: two fixed
+// "slots" hold one layer each, and while a layer computes from one slot a reader thread fills the other slot
+// with the next layer, using uncached zero-copy reads (llama_direct_reader).
+//
+// Prototype controls (environment variables, in MiB):
+//   LLAMA_MEM_BUDGET_MB   total memory budget; unset or 0 disables streaming
+//   LLAMA_MEM_RESERVE_MB  part of the budget kept for the context and runtime (default 160)
+//   LLAMA_MEM_STATS_FILE  optional file that receives the plan and the statistics
+
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <cstddef>
+#include <memory>
+
+struct llama_model_loader;
+
+class llama_weight_streamer {
+public:
+    // total budget in bytes from LLAMA_MEM_BUDGET_MB, 0 if unset
+    static size_t budget_from_env();
+
+    // Called by load_tensors() after the tensors are created and before their buffers are allocated.
+    // Places the tensors of the streamed layers in the slots and starts the reader thread.
+    // Returns nullptr when no budget is set, or when the weights fit in it.
+    // model_key identifies the model for find(): the address of its hparams.
+    static std::unique_ptr<llama_weight_streamer> create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev);
+
+    static llama_weight_streamer * find(const void * model_key);
+
+    // true for tensors whose data is streamed during inference (the loader must not load them)
+    static bool is_streamed(const ggml_tensor * t);
+
+    // ggml_backend_sched_eval_callback, user_data = llama_weight_streamer *
+    static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+
+    // call before computing a graph that runs the layers from the start
+    void begin_pass();
+
+    ~llama_weight_streamer();
+
+    llama_weight_streamer(const llama_weight_streamer &) = delete;
+    llama_weight_streamer & operator=(const llama_weight_streamer &) = delete;
+
+private:
+    llama_weight_streamer();
+
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-weight-streamer.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -563,6 +564,14 @@ llama_model_loader::llama_model_loader(
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    {
+        // weight streaming (LLAMA_MEM_BUDGET_MB): resident weights go to private memory and are read with direct I/O
+        const char * budget = getenv("LLAMA_MEM_BUDGET_MB");
+        if (budget != nullptr && atoll(budget) > 0) {
+            this->use_mmap      = false;
+            this->use_direct_io = true;
+        }
+    }
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1873,6 +1882,11 @@ bool llama_model_loader::load_all_data(
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models
+            continue;
+        }
+        if (llama_weight_streamer::is_streamed(cur)) {
+            // streamed from disk during inference, nothing to load now
+            size_done += ggml_nbytes(cur);
             continue;
         }
 

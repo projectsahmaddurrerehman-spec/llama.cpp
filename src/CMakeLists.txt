@@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-recurrent.cpp
     llama-mmap.cpp
     llama-direct-reader.cpp
+    llama-weight-streamer.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-weight-streamer.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -237,6 +238,15 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    // weight streaming (LLAMA_MEM_BUDGET_MB): the streamer swaps layers in at the layer boundaries of the graph
+    if (auto * streamer = llama_weight_streamer::find(&model.hparams)) {
+        if (cparams.cb_eval != nullptr) {
+            throw std::runtime_error("cb_eval cannot be combined with a memory budget (LLAMA_MEM_BUDGET_MB)");
+        }
+        cparams.cb_eval           = llama_weight_streamer::eval_callback;
+        cparams.cb_eval_user_data = streamer;
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -1893,6 +1903,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    // weight streaming: make sure the first streamed layer is loaded before the layers run
+    if (cparams.cb_eval == llama_weight_streamer::eval_callback) {
+        static_cast<llama_weight_streamer *>(cparams.cb_eval_user_data)->begin_pass();
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
