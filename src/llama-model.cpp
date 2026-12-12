@@ -1905,7 +1905,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && llama_weight_streamer::budget_from_env() == 0, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && llama_weight_streamer::budget_bytes(params.mem_budget_mb) == 0, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -2034,7 +2034,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // weight streaming (LLAMA_MEM_BUDGET_MB): keep what fits in the budget resident, stream the other layers from disk
     if (!ml.no_alloc) {
-        pimpl->streamer = llama_weight_streamer::create(ml, &hparams, cpu_dev);
+        pimpl->streamer = llama_weight_streamer::create(ml, &hparams, cpu_dev, llama_weight_streamer::budget_bytes(params.mem_budget_mb));
     }
 
     // create the backend buffers
@@ -3726,6 +3726,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.mem_budget_mb               =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

@@ -2694,6 +2694,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
+        {"--mem-budget-mb"}, "N",
+        "memory budget in MiB for models that do not fit in RAM: the weights that fit stay resident and the remaining layers are streamed from disk on every pass (default: 0 = disabled; CPU only; implies --load-mode dio and --no-repack)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.mem_budget_mb = value;
+        }
+    ).set_env("LLAMA_ARG_MEM_BUDGET_MB"));
+    add_opt(common_arg(
         {"-lzm", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"

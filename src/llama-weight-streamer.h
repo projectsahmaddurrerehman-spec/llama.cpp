@@ -5,8 +5,9 @@
 // "slots" hold one layer each, and while a layer computes from one slot a reader thread fills the other slot
 // with the next layer, using uncached zero-copy reads (llama_direct_reader).
 //
-// Prototype controls (environment variables, in MiB):
-//   LLAMA_MEM_BUDGET_MB   total memory budget; unset or 0 disables streaming
+// Controls (in MiB):
+//   llama_model_params::mem_budget_mb / --mem-budget-mb   total memory budget, 0 disables streaming
+//   LLAMA_MEM_BUDGET_MB   the same budget from the environment, used when the parameter is 0
 //   LLAMA_MEM_RESERVE_MB  part of the budget kept for the context and runtime (default 160)
 //   LLAMA_MEM_STATS_FILE  optional file that receives the plan and the statistics
 
@@ -14,20 +15,21 @@
 #include "ggml-backend.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 struct llama_model_loader;
 
 class llama_weight_streamer {
 public:
-    // total budget in bytes from LLAMA_MEM_BUDGET_MB, 0 if unset
-    static size_t budget_from_env();
+    // total budget in bytes: mem_budget_mb if it is set, otherwise LLAMA_MEM_BUDGET_MB; 0 = disabled
+    static size_t budget_bytes(uint32_t mem_budget_mb);
 
     // Called by load_tensors() after the tensors are created and before their buffers are allocated.
     // Places the tensors of the streamed layers in the slots and starts the reader thread.
-    // Returns nullptr when no budget is set, or when the weights fit in it.
+    // Returns nullptr when the budget is 0, or when the weights fit in it.
     // model_key identifies the model for find(): the address of its hparams.
-    static std::unique_ptr<llama_weight_streamer> create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev);
+    static std::unique_ptr<llama_weight_streamer> create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev, size_t budget);
 
     static llama_weight_streamer * find(const void * model_key);
 

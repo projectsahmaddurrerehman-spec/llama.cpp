@@ -65,15 +65,14 @@ size_t ws_env_mib(const char * name, size_t def_mib) {
     return n > 0 ? (size_t) n * WS_MIB : 0;
 }
 
-// prototype reporting: stderr, plus the file named by LLAMA_MEM_STATS_FILE
+// the log, plus the file named by LLAMA_MEM_STATS_FILE
 void ws_report(const char * fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "%s\n", buf);
-    fflush(stderr);
+    LLAMA_LOG_INFO("%s\n", buf);
     const char * path = getenv("LLAMA_MEM_STATS_FILE");
     if (path != nullptr && *path != '\0') {
         if (FILE * f = fopen(path, "a")) {
@@ -84,21 +83,57 @@ void ws_report(const char * fmt, ...) {
 }
 
 struct ws_tensor {
-    ggml_tensor * t   = nullptr;
-    size_t        off = 0; // offset from the start of the layer's range
+    ggml_tensor * t    = nullptr;
+    uint16_t      file = 0;
+    size_t        off  = 0; // offset in the file while planning, then the offset inside a slot
+    size_t        size = 0;
+};
+
+// tensors of one layer that are stored next to each other in a file
+struct ws_run {
+    uint16_t file     = 0;
+    size_t   file_off = 0; // aligned
+    size_t   file_len = 0; // aligned, except at the end of the file
+    size_t   slot_off = 0; // aligned position inside a slot
 };
 
 struct ws_layer {
-    int      il       = -1;
-    uint16_t file     = 0;
-    size_t   lo       = SIZE_MAX; // byte range of the tensors in the file
-    size_t   hi       = 0;
-    size_t   bytes    = 0;        // sum of the tensor sizes
-    size_t   file_off = 0;        // aligned range that is read into a slot
-    size_t   file_len = 0;
-    bool     ok       = true;
+    int    il    = -1;
+    size_t bytes = 0; // sum of the tensor sizes: the memory used when the layer is resident
+    size_t size  = 0; // slot space, and bytes read per pass, when the layer is streamed
+    std::vector<ws_run>    runs;
     std::vector<ws_tensor> tensors;
 };
+
+// group the tensors of a layer into runs that are stored together, and lay the runs out one after another in a slot
+void ws_plan_layer(ws_layer & l, const std::vector<std::unique_ptr<llama_direct_reader>> & readers, size_t align) {
+    const size_t max_gap = 64 * 1024; // read through gaps up to this size
+    std::sort(l.tensors.begin(), l.tensors.end(), [](const ws_tensor & a, const ws_tensor & b) {
+        return a.file != b.file ? a.file < b.file : a.off < b.off;
+    });
+    size_t i = 0;
+    while (i < l.tensors.size()) {
+        const uint16_t file = l.tensors[i].file;
+        const size_t   lo   = l.tensors[i].off;
+        size_t hi = lo + l.tensors[i].size;
+        size_t j  = i + 1;
+        while (j < l.tensors.size() && l.tensors[j].file == file && l.tensors[j].off <= hi + max_gap) {
+            hi = std::max(hi, l.tensors[j].off + l.tensors[j].size);
+            j++;
+        }
+        ws_run run;
+        run.file     = file;
+        run.file_off = ws_align_down(lo, align);
+        run.file_len = std::min(ws_align_up(hi, align), readers[file]->size()) - run.file_off;
+        run.slot_off = l.size;
+        for (size_t k = i; k < j; ++k) {
+            l.tensors[k].off = run.slot_off + (l.tensors[k].off - run.file_off);
+        }
+        l.size += ws_align_up(run.file_len, align);
+        l.runs.push_back(run);
+        i = j;
+    }
+}
 
 enum ws_state { WS_FREE, WS_LOADING, WS_READY };
 
@@ -146,8 +181,8 @@ struct llama_weight_streamer::impl {
     uint64_t n_passes = 0, n_reads = 0, n_resync = 0, bytes_read = 0;
     double   t_read = 0.0, t_wait = 0.0;
 
-    int       n_stream() const        { return (int) stream.size(); }
-    uint8_t * slot_ptr(int s) const   { return base + (size_t) s * slot_size; }
+    int       n_stream() const      { return (int) stream.size(); }
+    uint8_t * slot_ptr(int s) const { return base + (size_t) s * slot_size; }
 
     // reader thread
     void run() {
@@ -162,12 +197,21 @@ struct llama_weight_streamer::impl {
                 job = jobs.front();
                 jobs.pop_front();
             }
-            const ws_layer & l = stream[job.k];
+            const ws_layer & l   = stream[job.k];
+            uint8_t *        dst = slot_ptr(job.slot);
             std::string err;
             const double t0 = ws_now();
             try {
-                const llama_dio_request req = { l.file_off, l.file_len, slot_ptr(job.slot) };
-                readers[l.file]->read(&req, 1);
+                // one read call per file; the runs are sorted by file
+                std::vector<llama_dio_request> reqs;
+                for (size_t i = 0; i < l.runs.size(); ) {
+                    const uint16_t file = l.runs[i].file;
+                    reqs.clear();
+                    for (; i < l.runs.size() && l.runs[i].file == file; ++i) {
+                        reqs.push_back({ l.runs[i].file_off, l.runs[i].file_len, dst + l.runs[i].slot_off });
+                    }
+                    readers[file]->read(reqs.data(), reqs.size());
+                }
             } catch (const std::exception & e) {
                 err = e.what();
             }
@@ -179,7 +223,7 @@ struct llama_weight_streamer::impl {
                 }
                 slots[job.slot].state = WS_READY;
                 n_reads++;
-                bytes_read += l.file_len;
+                bytes_read += l.size;
                 t_read     += dt;
             }
             cv.notify_all();
@@ -334,7 +378,10 @@ llama_weight_streamer::~llama_weight_streamer() {
     ws_free_aligned(p.base);
 }
 
-size_t llama_weight_streamer::budget_from_env() {
+size_t llama_weight_streamer::budget_bytes(uint32_t mem_budget_mb) {
+    if (mem_budget_mb > 0) {
+        return (size_t) mem_budget_mb * WS_MIB;
+    }
     return ws_env_mib("LLAMA_MEM_BUDGET_MB", 0);
 }
 
@@ -373,8 +420,7 @@ bool llama_weight_streamer::eval_callback(struct ggml_tensor * t, bool ask, void
     return true;
 }
 
-std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev) {
-    const size_t budget = budget_from_env();
+std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model_loader & ml, const void * model_key, ggml_backend_dev_t cpu_dev, size_t budget) {
     if (budget == 0 || ml.files.empty() || cpu_dev == nullptr) {
         return nullptr;
     }
@@ -402,7 +448,7 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     // collect the per-layer tensors that live in the default CPU buffer type
     ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
     std::map<int, ws_layer> by_layer;
-    size_t total = 0;
+    size_t total = 0, layer_bytes = 0;
     for (auto & it : ml.ctx_map) {
         if (it.first.lazy || it.first.buft != cpu_buft || !it.second) {
             continue;
@@ -416,46 +462,26 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
                 continue;
             }
             const auto * w = ml.get_weight(ggml_get_name(t));
-            if (w == nullptr || t->data != nullptr || t->view_src != nullptr) {
+            if (w == nullptr || w->idx >= readers.size() || t->data != nullptr || t->view_src != nullptr) {
                 continue;
             }
             ws_layer & l = by_layer[il];
-            if (l.tensors.empty()) {
-                l.il   = il;
-                l.file = w->idx;
-            }
-            if (w->idx != l.file) {
-                l.ok = false; // the layer is spread over several files
-            }
-            l.lo     = std::min(l.lo, w->offs);
-            l.hi     = std::max(l.hi, w->offs + n);
+            l.il     = il;
             l.bytes += n;
-            l.tensors.push_back({ t, w->offs });
+            l.tensors.push_back({ t, w->idx, w->offs, n });
+            layer_bytes += n;
         }
     }
 
-    // the layers that can be streamed: their tensors are stored together in one file
+    // lay out every layer as it would sit in a slot
     std::vector<ws_layer> cand; // ordered by layer index
-    size_t max_len = 0, layer_bytes = 0;
+    size_t max_size = 0;
     for (auto & it : by_layer) {
-        ws_layer & l = it.second;
-        if (l.hi - l.lo > l.bytes + l.bytes / 8 + WS_MIB) {
-            l.ok = false;
-        }
-        if (!l.ok) {
-            continue;
-        }
-        l.file_off = ws_align_down(l.lo, align);
-        l.file_len = std::min(ws_align_up(l.hi, align), readers[l.file]->size()) - l.file_off;
-        for (auto & wt : l.tensors) {
-            wt.off -= l.file_off;
-        }
-        max_len      = std::max(max_len, l.file_len);
-        layer_bytes += l.bytes;
-        cand.push_back(std::move(l));
+        ws_plan_layer(it.second, readers, align);
+        max_size = std::max(max_size, it.second.size);
+        cand.push_back(std::move(it.second));
     }
-    const size_t n_skipped = by_layer.size() - cand.size();
-    const size_t fixed     = total - layer_bytes; // never streamed: embeddings, norms, layers that cannot be streamed
+    const size_t fixed = total - layer_bytes; // never streamed: embeddings, norms and other tensors outside the layers
 
     if (fixed + layer_bytes <= weights_budget) {
         ws_report("weight streamer: not needed, %.0f MiB of weights fit in the budget (%.0f MiB - %.0f MiB reserve)",
@@ -468,7 +494,7 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     }
 
     // keep the first layers resident while they fit, stream the rest
-    const size_t slots_bytes = (size_t) n_slots * ws_align_up(max_len, align);
+    const size_t slots_bytes = (size_t) n_slots * max_size;
     size_t avail = weights_budget > fixed + slots_bytes ? weights_budget - fixed - slots_bytes : 0;
     size_t n_pin = 0, pinned_bytes = 0;
     while (n_pin + n_slots + 1 <= cand.size() && cand[n_pin].bytes <= avail) {
@@ -484,17 +510,19 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     p.readers   = std::move(readers);
     p.stream.assign(std::make_move_iterator(cand.begin() + n_pin), std::make_move_iterator(cand.end()));
 
-    size_t max_tensor = 0, stream_bytes = 0;
+    size_t max_tensor = 0, stream_bytes = 0, n_scattered = 0;
     int    max_il     = 0;
     for (const auto & l : p.stream) {
-        p.slot_size   = std::max(p.slot_size, l.file_len);
+        p.slot_size   = std::max(p.slot_size, l.size);
         max_il        = std::max(max_il, l.il);
-        stream_bytes += l.file_len;
+        stream_bytes += l.size;
+        if (l.runs.size() > 1) {
+            n_scattered++;
+        }
         for (const auto & wt : l.tensors) {
-            max_tensor = std::max(max_tensor, ggml_nbytes(wt.t));
+            max_tensor = std::max(max_tensor, wt.size);
         }
     }
-    p.slot_size = ws_align_up(p.slot_size, align);
     const size_t slots_size = (size_t) n_slots * p.slot_size;
 
     p.base = (uint8_t *) ws_alloc_aligned(slots_size, align);
@@ -536,11 +564,11 @@ std::unique_ptr<llama_weight_streamer> llama_weight_streamer::create(llama_model
     ws_report("weight streamer: resident %.0f MiB = %.0f MiB embeddings and other tensors + %.0f MiB for %s + %d slots x %.0f MiB",
               ws_mib(fixed + pinned_bytes + slots_size), ws_mib(fixed), ws_mib(pinned_bytes), resident_layers.c_str(), n_slots, ws_mib(p.slot_size));
     ws_report("weight streamer: streaming layers %d-%d from disk, %.0f MiB per pass", p.stream.front().il, p.stream.back().il, ws_mib(stream_bytes));
+    if (n_scattered > 0) {
+        ws_report("weight streamer: %zu of the streamed layers are stored in several ranges of the model files", n_scattered);
+    }
     if (fixed + slots_size > weights_budget) {
         ws_report("weight streamer: warning: the budget is too small, at least %.0f MiB is needed", ws_mib(fixed + slots_size + reserve));
-    }
-    if (n_skipped > 0) {
-        ws_report("weight streamer: %zu layers stay resident because their tensors are not stored together", n_skipped);
     }
 
     return res;
